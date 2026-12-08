@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: modulo-bridge
+  labels:
+    app.kubernetes.io/name: modulo-bridge
+data:
+  # Broker reachable from the Pi and from Home Assistant.
+  MQTT_HOST: mosquitto
+  MQTT_PORT: "1883"
+  RUST_LOG: info

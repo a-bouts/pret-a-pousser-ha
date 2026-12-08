@@ -1,0 +1,6 @@
+/target
+/result
+/result-bin
+/.direnv
+.env
+deploy/k8s/secret.yaml

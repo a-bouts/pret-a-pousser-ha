@@ -1,0 +1,54 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: modulo-bridge
+  labels:
+    app.kubernetes.io/name: modulo-bridge
+spec:
+  # One BLE link at a time: never run two bridges against the same Modulo.
+  replicas: 1
+  # Recreate (not RollingUpdate): the old pod must release BLE before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: modulo-bridge
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: modulo-bridge
+    spec:
+      # Pin to the Pi that owns the Bluetooth adapter.
+      nodeSelector:
+        kubernetes.io/hostname: replace-with-pi-hostname
+      # Leave time for the bridge to publish `offline` on SIGTERM.
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: modulo-bridge
+          image: modulo-bridge:0.1.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: modulo-bridge
+            - secretRef:
+                name: modulo-bridge
+          securityContext:
+            # BlueZ D-Bus policy usually only allows root to scan/connect.
+            # Raise to `privileged: true` only if the pod still gets permission errors.
+            runAsUser: 0
+            runAsGroup: 0
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            # btleplug talks to BlueZ over D-Bus; it does not touch /dev/hci* directly.
+            - name: dbus
+              mountPath: /run/dbus
+      volumes:
+        - name: dbus
+          hostPath:
+            path: /run/dbus
+            type: Directory

@@ -1,0 +1,121 @@
+# Modulo → Home Assistant
+
+Control a **Prêt à Pousser Modulo** indoor garden from Home Assistant over Bluetooth LE,
+through a small MQTT bridge written in Rust.
+
+```
+Home Assistant (MQTT)  ──►  modulo-bridge (Linux + BlueZ)  ──BLE, on demand──►  Modulo
+```
+
+The bridge connects only for the duration of a command (connect → write both LED ramps →
+disconnect), so the vendor app remains usable between commands.
+
+## Status
+
+- Protocol known from a working ESPHome setup shared on the HACF forum:
+  service `c9d9bff1-…`, characteristics `…f5` and `…f6`, write `0x64` for on and `0x00` for off.
+- The bridge, MQTT discovery, CLI probe and unit tests are implemented.
+- **Not yet validated on hardware**: GATT properties, brightness semantics, manual-mode
+  persistence after a power cut.
+
+## Requirements
+
+- Linux host with BlueZ and a working D-Bus system bus, close enough to the Modulo.
+- The Modulo in **manual mode ON** (otherwise writes are ignored).
+- An MQTT broker reachable by both the bridge and Home Assistant.
+- Nix for building (the flake provides the Rust toolchain and `libdbus`).
+
+## Build and test
+
+```sh
+nix develop -c cargo test
+nix develop -c cargo clippy --all-targets -- -D warnings
+nix build .#            # ./result/bin/{modulo-bridge,modulo-probe}
+nix build .#container   # ./result = OCI image tarball for the host architecture
+```
+
+Deployment (Kubernetes pod on the Pi, or systemd fallback): see
+[`docs/DEPLOY.md`](docs/DEPLOY.md) and [`deploy/k8s/`](deploy/k8s).
+
+## Run the bridge
+
+```sh
+MODULO_ADDRESS=AA:BB:CC:DD:EE:FF \
+MQTT_HOST=mosquitto.internal \
+./result/bin/modulo-bridge
+```
+
+All settings are flags or environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `MODULO_ADDRESS` | – | BLE address (preferred) |
+| `MODULO_NAME` | – | BLE name substring, if no address |
+| `MQTT_HOST` | `localhost` | broker host |
+| `MQTT_PORT` | `1883` | broker port |
+| `MQTT_USERNAME` / `MQTT_PASSWORD` | – | optional credentials |
+| `MQTT_CLIENT_ID` | `modulo-bridge` | MQTT client id |
+| `RUST_LOG` | `info` | log level |
+
+TLS is not supported in v1 (plain MQTT on the internal network).
+
+## Home Assistant
+
+1. Add the **MQTT** integration, pointing at the same broker.
+2. Start the bridge: it publishes `homeassistant/switch/modulo/config` (retained) and the
+   availability topic `modulo/bridge/status`.
+3. `switch.modulo` appears automatically. State is optimistic: it reflects the last
+   successful write, not a read-back from the device.
+4. Schedule on/off with a normal HA automation.
+
+Topics:
+
+| Topic | Direction | Payload |
+|---|---|---|
+| `modulo/switch/set` | HA → bridge | `ON` / `OFF` |
+| `modulo/switch/state` | bridge → HA | `ON` / `OFF` (retained) |
+| `modulo/bridge/status` | bridge → HA | `online` / `offline` (retained, LWT) |
+| `modulo/bridge/error` | bridge → HA | last error message (not retained) |
+
+## Hardware probe
+
+`modulo-probe` is used to document the device before/while validating:
+
+```sh
+modulo-probe scan                 # nearby BLE devices
+modulo-probe dump                 # connect and print the GATT tree
+modulo-probe read <uuid>          # read one characteristic (hex)
+modulo-probe write <uuid> 32      # raw write, for brightness experiments
+modulo-probe on / off             # write both LED ramps
+```
+
+The target comes from `--address` / `--name` or `MODULO_ADDRESS` / `MODULO_NAME`.
+
+## Behaviour
+
+- Two write attempts with a short backoff, then an error is published and the previous state
+  is kept (no silent state change).
+- The BLE link is released after every command; the vendor app can connect between commands.
+- If the app is connected when a command arrives, the command fails; the error appears on
+  `modulo/bridge/error`.
+- Full test plan and design rationale: `DESIGN.md` and `RESEARCH.md`.
+
+## Repository layout
+
+```
+src/protocol.rs        UUIDs and on/off values
+src/ble.rs             btleplug client, on-demand connection, retries
+src/bridge.rs          MQTT loop, discovery, availability, command handling
+src/config.rs          MQTT settings
+src/bin/modulo-bridge.rs
+src/bin/modulo-probe.rs
+tests/                 unit tests without hardware
+deploy/k8s/            Deployment, ConfigMap, Secret example, kustomization
+docs/DEPLOY.md         Kubernetes and systemd deployment notes
+harness/               project brief, task and roadmap
+```
+
+## Security
+
+No MAC address, credential or secret is stored in this repository. Deployment values belong
+in the host environment (systemd `EnvironmentFile`, Kubernetes Secret, …).

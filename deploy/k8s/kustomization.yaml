@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The Secret is intentionally not listed: create it separately from
+# secret.example.yaml or with `kubectl create secret`.
+resources:
+  - configmap.yaml
+  - deployment.yaml

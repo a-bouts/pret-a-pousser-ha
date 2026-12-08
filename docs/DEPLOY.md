@@ -171,8 +171,8 @@ settings, and set `MQTT_TLS=true`; not needed for the internal broker.
 
 ## Validation checklist (owner-side)
 
-1. `modulo-probe scan` finds the Modulo; `dump` lists service/characteristics.
-2. `modulo-probe on` / `off` toggles both LED ramps; `0x32` experiment for brightness.
+1. `modulo-probe scan` finds the Modulo; `dump` lists service/characteristics. *(done: `Modulo2`, GATT confirmed)*
+2. `modulo-probe on` / `off` toggles both LED ramps. *(done)* Brightness scale is 0-100 (`0x64` on, `0x32`=50, `0x4B`=75); in linked mode write the same value to both `...f5`/`...f6`.
 3. Bridge running: `switch.modulo` appears in HA via discovery.
 4. Toggle from HA; both ramps react within a few seconds.
 5. Open the vendor app between commands: it connects; then a command from HA still works

@@ -50,20 +50,31 @@ switch:
       # same writes with [0x00]
 ```
 
-## Hypotheses (to confirm on hardware)
-- `0x00`-`0x64` might set intensity, not just on/off.
-- Other characteristics in the same service may expose state/mode/schedule.
-- State is likely not readable → optimistic state in HA.
-- Manual mode may reset after a power cut.
-- Writing only one characteristic may leave one ramp in the previous state.
+## Hardware validation (2026-12-08, owner-side, macOS + btleplug)
+- Scan (macOS): device advertised as `Modulo2` (RSSI weak at distance). btleplug/CoreBluetooth did not expose the real BLE MAC (`00:00:00:00:00:00` shown); use `MODULO_NAME=Modulo2` on macOS. Real MAC should be read from Linux/BlueZ (`bluetoothctl`) for stable config on the Pi.
+- `dump`: service `c9d9bff1-...` present with characteristics `...bff2`..`...bffc`. `...bff5` and `...bff6` are `READ | WRITE` (matches protocol). A noisy btleplug/BlueZ disconnect log line was observed, but the dump completed.
+- `on`/`off`: writing `0x64`/`0x00` to both ramps works.
+- Readback: both `...bff5` and `...bff6` returned `0x64` when on.
+- Brightness scale confirmed as **0-100 (percent)**, not 0-255: values observed via the app were `0x4B` (75) and `0x32` (50); `0x64` (100) = full on, `0x00` = off.
+- Two ramps / linked mode: in the default "linked" (associated) mode the device accepts a write only when **both** characteristics receive the **same value**. Writing a single characteristic leaves sides mismatched and the write is ignored (readback unchanged). Writing the same value to both works. When the app dissociates sides, different values can be set per ramp (`...bff5` vs `...bff6`).
+- Not yet tested: brightness write via probe in linked mode (both sides same value), link/unlink command, manual-mode persistence across power loss, on-demand reconnect reliability / app access between commands, 24 h schedule, deployment on the Pi.
+
+## Hypotheses / status
+- [confirmed] `0x00`-`0x64` sets intensity as a 0-100 percent value (not just on/off); 0/100 proven by writes, 50/75 observed by readback.
+- [confirmed] The two characteristics drive two separate LED ramps; in linked mode both must be written with the same value.
+- [open] Other characteristics in the same service may expose state/mode/schedule and the link/unlink setting.
+- [open] State is not pushed by the device (no notify observed in probe); optimistic state in HA remains the right model.
+- [open] Manual mode may reset after a power cut.
+- [open] The app may switch the device back to automatic mode when used.
 
 ## Open questions
-- GATT properties: which characteristics are read/notify/write?
-- Does the device report current state?
+- Which characteristic controls link/unlink (associated vs dissociated ramps)?
+- Which characteristic(s) expose/control the schedule (time slots / plages horaires)?
+- Does the device report current state/notify on any characteristic?
 - Does manual mode persist across power loss?
 - Does the app switch the device back to automatic mode when used?
 - Does connecting/disconnecting repeatedly work reliably (on-demand model)?
-- BLE name advertised by the device (for name-based discovery).
+- Real BLE MAC address (read from Linux/BlueZ on the Pi; macOS does not expose it).
 
 ## Sources
 - HACF forum (working Modulo ESPHome config): https://forum.hacf.fr/t/concours-dodo-les-plantes-bureau-eclairee-au-revoir-telecommande-infrarouge-et-cadre-numerique/55470

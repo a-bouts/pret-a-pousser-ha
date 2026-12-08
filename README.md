@@ -12,11 +12,12 @@ disconnect), so the vendor app remains usable between commands.
 
 ## Status
 
-- Protocol known from a working ESPHome setup shared on the HACF forum:
-  service `c9d9bff1-…`, characteristics `…f5` and `…f6`, write `0x64` for on and `0x00` for off.
+- Protocol confirmed on hardware (Modulo2): service `c9d9bff1-…`, characteristics `…f5` and
+  `…f6` (`READ | WRITE`). Write the **same** value to **both** ramps (linked mode): `0x64` (100) = on,
+  `0x00` = off. Brightness is a 0–100 percent scale (`0x32` = 50, `0x4B` = 75 observed).
 - The bridge, MQTT discovery, CLI probe and unit tests are implemented.
-- **Not yet validated on hardware**: GATT properties, brightness semantics, manual-mode
-  persistence after a power cut.
+- **Still to validate**: link/unlink and schedule characteristics, manual-mode persistence after a
+  power cut, on-demand reconnect reliability over time, and deployment on the Pi.
 
 ## Requirements
 

@@ -56,8 +56,8 @@ switch:
 - `on`/`off`: writing `0x64`/`0x00` to both ramps works.
 - Readback: both `...bff5` and `...bff6` returned `0x64` when on.
 - Brightness scale confirmed as **0-100 (percent)**, not 0-255: values observed via the app were `0x4B` (75) and `0x32` (50); `0x64` (100) = full on, `0x00` = off.
-- Two ramps / linked mode: in the default "linked" (associated) mode the device accepts a write only when **both** characteristics receive the **same value**. Writing a single characteristic leaves sides mismatched and the write is ignored (readback unchanged). Writing the same value to both works. When the app dissociates sides, different values can be set per ramp (`...bff5` vs `...bff6`).
-- Not yet tested: brightness write via probe in linked mode (both sides same value), link/unlink command, manual-mode persistence across power loss, on-demand reconnect reliability / app access between commands, 24 h schedule, deployment on the Pi.
+- Two ramps / link mode: the two characteristics control the two ramps independently. Writing the **same** value to both keeps them linked (same level). Writing **different** values dissociates them (confirmed: setting different values per ramp works). In linked mode, writing a single characteristic leaves sides mismatched and the change is ignored (readback unchanged); write both.
+- Not yet tested: manual-mode persistence across power loss, on-demand reconnect reliability / app access between commands, 24 h schedule, deployment on the Pi.
 
 ## Characteristic map (2026-12-09, owner-side reads)
 

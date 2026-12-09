@@ -86,11 +86,19 @@ Topics:
 modulo-probe scan                 # nearby BLE devices
 modulo-probe dump                 # connect and print the GATT tree
 modulo-probe read <uuid>          # read one characteristic (hex)
-modulo-probe write <uuid> 32      # raw write, for brightness experiments
-modulo-probe on / off             # write both LED ramps
+modulo-probe write <uuid> 32      # raw write to a single characteristic (hex, no 0x)
+modulo-probe on / off             # write both LED ramps (0x64 / 0x00)
 ```
 
 The target comes from `--address` / `--name` or `MODULO_ADDRESS` / `MODULO_NAME`.
+
+Notes:
+- `on`/`off` write the same value to both ramps (`...bff5` and `...bff6`). `write` targets a
+  single characteristic.
+- In linked (associated) mode the two ramps must carry the same value; writing one ramp alone
+  leaves them mismatched and the change is ignored. To set a brightness manually, write the
+  same value to both ramps. Setting different values per ramp is how the device dissociates
+  (unlinks) them.
 
 ## Behaviour
 

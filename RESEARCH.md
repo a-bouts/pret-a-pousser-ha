@@ -59,21 +59,74 @@ switch:
 - Two ramps / linked mode: in the default "linked" (associated) mode the device accepts a write only when **both** characteristics receive the **same value**. Writing a single characteristic leaves sides mismatched and the write is ignored (readback unchanged). Writing the same value to both works. When the app dissociates sides, different values can be set per ramp (`...bff5` vs `...bff6`).
 - Not yet tested: brightness write via probe in linked mode (both sides same value), link/unlink command, manual-mode persistence across power loss, on-demand reconnect reliability / app access between commands, 24 h schedule, deployment on the Pi.
 
+## Characteristic map (2026-12-09, owner-side reads)
+
+All values below are little-endian where multi-byte. Encoding for time/schedule values is seconds since midnight (uint32 LE).
+
+| UUID (suffix) | R/W | Role (confidence) | Notes |
+|---|---|---|---|
+| `...bff2` | R/W | Device clock (high) | Seconds since midnight, uint32 LE (e.g. `0x000081C8` = 33224 s = 09:13:44). Advances over time and matches local time. Candidate to write for drift/DST correction (not yet tested). |
+| `...bff3` | R/W | Unknown (constant) | `0xC3` in all captures. |
+| `...bff4` | R/W | Unknown (constant) | `0xC3` in all captures. |
+| `...bff5` | R/W | Left ramp intensity (confirmed) | 0-100 percent (`0x00` off, `0x32`=50, `0x4B`=75, `0x64`=100). |
+| `...bff6` | R/W | Right ramp intensity (confirmed) | Same encoding as `...bff5`. |
+| `...bff7` | R/W | Left ramp schedule start (high) | Seconds since midnight, uint32 LE. |
+| `...bff8` | R/W | Right ramp schedule start (high) | Seconds since midnight, uint32 LE. |
+| `...bff9` | R/W | Left ramp schedule end (high) | Seconds since midnight, uint32 LE. |
+| `...bffa` | R/W | Right ramp schedule end (high) | Seconds since midnight, uint32 LE. |
+| `...bffb` | R   | Unknown (constant) | `0x06` in all captures. |
+| `...bffc` | R/W | Unknown (constant) | `0x00 00 00 00` in all captures (schedule disabled flag? to confirm). |
+
+Observations:
+- Schedule is per-ramp: `(f5, f7, f9) = left (intensity, start, end)`, `(f6, f8, fa) = right (intensity, start, end)`. In linked mode the two sides carry the same values; in dissociated mode they diverge.
+- Schedule values showed a **static +9 min (+540 s) offset** vs the times set in the app, consistent across all four fields (app 07:30/20:00/09:30/23:15 -> device 07:39:00/20:09:00/09:39:00/23:24:00). Re-read later confirmed the schedule values are fixed (no drift); the clock (`f2`) advances correctly. Offset cause still to confirm (encoding quirk vs UI rounding); writing must account for it.
+- No dedicated on/off flag observed; power appears driven only by intensity on `f5/f6` (0/100). Still to be proven by write tests on other characteristics.
+- Link/unlink (associate/dissociate) has no obvious dedicated flag in these fields; it may be implicit (ramp values equal vs different). Needs a controlled diff (same intensity, toggle link only).
+
+Raw captures (hex, as read):
+
+```text
+OFF (linked)
+f2: 25 7a 00 00  f3: c3  f4: c3  f5: 00  f6: 00
+f7: 00 00 00 00  f8: 00 00 00 00  f9: 44 51 01 00  fa: 44 51 01 00  ffb: 06  ffc: 00 00 00 00
+
+Manual ON 0x4B (linked)
+f2: ad 7a 00 00  f3: c3  f4: c3  f5: 4b  f6: 4b
+f7: 88 77 00 00  f8: 88 77 00 00  f9: 70 43 01 00  fa: 70 43 01 00  ffb: 06  ffc: 00 00 00 00
+
+Dissociated 0x4B / 0x64
+f2: e4 7a 00 00  f3: c3  f4: c3  f5: 4b  f6: 64
+f7: a4 79 00 00  f8: a4 79 00 00  f9: 8c 45 01 00  fa: 8c 45 01 00  ffb: 06  ffc: 00 00 00 00
+
+Associated 0x32 (linked)
+f2: 39 7f 00 00  f3: c3  f4: c3  f5: 32  f6: 32
+f7: c0 7b 00 00  f8: c0 7b 00 00  f9: a8 47 01 00  fa: a8 47 01 00  ffb: 06  ffc: 00 00 00 00
+
+Dissociated with schedules (left 07:30->20:00 @100, right 09:30->23:15 @50; app-reported times)
+f2: c8 81 00 00  f3: c3  f4: c3  f5: 64  f6: 32
+f7: 94 6b 00 00  f8: b4 87 00 00  f9: 5c 1b 01 00  fa: 10 49 01 00  ffb: 06  ffc: 00 00 00 00
+```
+
 ## Hypotheses / status
 - [confirmed] `0x00`-`0x64` sets intensity as a 0-100 percent value (not just on/off); 0/100 proven by writes, 50/75 observed by readback.
 - [confirmed] The two characteristics drive two separate LED ramps; in linked mode both must be written with the same value.
-- [open] Other characteristics in the same service may expose state/mode/schedule and the link/unlink setting.
+- [likely] `f2` is the device clock (seconds since midnight, uint32 LE); it tracks local time. Writing it to correct drift/DST is plausible but untested.
+- [likely] `f7/f8` are per-ramp schedule start and `f9/fa` per-ramp schedule end (seconds since midnight, uint32 LE), with a static +9 min (+540 s) offset vs app-displayed times. `ffc` role unknown (possibly schedule enable/flag).
+- [open] Other characteristics in the same service may expose mode/config and the link/unlink setting (`f3`, `f4`, `ffc` candidates).
 - [open] State is not pushed by the device (no notify observed in probe); optimistic state in HA remains the right model.
 - [open] Manual mode may reset after a power cut.
 - [open] The app may switch the device back to automatic mode when used.
 
 ## Open questions
-- Which characteristic controls link/unlink (associated vs dissociated ramps)?
-- Which characteristic(s) expose/control the schedule (time slots / plages horaires)?
+- Which characteristic controls link/unlink (associated vs dissociated ramps)? (no obvious dedicated flag; may be implicit)
+- Confirm schedule encoding by write: do writes to `f7/f8/f9/fa` take effect, and is the +9 min (+540 s) offset required on write too?
+- What is `ffc` (schedule enable/other)? What are `f3`/`f4` (`0xC3`) and `ffb` (`0x06`)?
+- Can `f2` (clock) be written to correct drift / daylight saving time?
+- Prove no other on/off control exists by write-testing remaining writable characteristics (with restore).
 - Does the device report current state/notify on any characteristic?
 - Does manual mode persist across power loss?
 - Does the app switch the device back to automatic mode when used?
-- Does connecting/disconnecting repeatedly work reliably (on-demand model)?
+- Does connecting/disconnecting repeatedly work reliably (on-demand model)? (module blinks on each new connection; no known way to disable)
 - Real BLE MAC address (read from Linux/BlueZ on the Pi; macOS does not expose it).
 
 ## Sources

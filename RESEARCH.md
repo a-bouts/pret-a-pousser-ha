@@ -70,17 +70,18 @@ All values below are little-endian where multi-byte. Encoding for time/schedule 
 | `...bff4` | R/W | Unknown (constant) | `0xC3` in all captures. |
 | `...bff5` | R/W | Left ramp intensity (confirmed) | 0-100 percent (`0x00` off, `0x32`=50, `0x4B`=75, `0x64`=100). |
 | `...bff6` | R/W | Right ramp intensity (confirmed) | Same encoding as `...bff5`. |
-| `...bff7` | R/W | Left ramp schedule start (high) | Seconds since midnight, uint32 LE. |
-| `...bff8` | R/W | Right ramp schedule start (high) | Seconds since midnight, uint32 LE. |
-| `...bff9` | R/W | Left ramp schedule end (high) | Seconds since midnight, uint32 LE. |
-| `...bffa` | R/W | Right ramp schedule end (high) | Seconds since midnight, uint32 LE. |
+| `...bff7` | R/W | Left ramp schedule start (confirmed) | Seconds since midnight, uint32 LE. |
+| `...bff8` | R/W | Right ramp schedule start (confirmed) | Seconds since midnight, uint32 LE. |
+| `...bff9` | R/W | Left ramp schedule end (confirmed) | Seconds since midnight, uint32 LE. |
+| `...bffa` | R/W | Right ramp schedule end (confirmed) | Seconds since midnight, uint32 LE. |
 | `...bffb` | R   | Unknown (constant) | `0x06` in all captures. |
 | `...bffc` | R/W | Unknown (constant) | `0x00 00 00 00` in all captures (schedule disabled flag? to confirm). |
 
 Observations:
 - Schedule is per-ramp: `(f5, f7, f9) = left (intensity, start, end)`, `(f6, f8, fa) = right (intensity, start, end)`. In linked mode the two sides carry the same values; in dissociated mode they diverge.
-- Schedule values showed a **static +9 min (+540 s) offset** vs the times set in the app, consistent across all four fields (app 07:30/20:00/09:30/23:15 -> device 07:39:00/20:09:00/09:39:00/23:24:00). Re-read later confirmed the schedule values are fixed (no drift); the clock (`f2`) advances correctly. Offset cause still to confirm (encoding quirk vs UI rounding); writing must account for it.
-- Schedule trigger confirmed against device clock: after setting `f2` to ~09:28, the right ramp turned on when `f2` reached the stored start `f8` = 09:39:00 (app-displayed 09:30), confirming the +9 min offset is in the stored value and schedules are evaluated against `f2`.
+- Schedule encoding is **seconds since midnight (uint32 LE), no offset**: setting the app to 13:00/13:15 stored `d0 b6 00 00` (46800 s = 13:00:00) and `54 ba 00 00` (47700 s = 13:15:00), matching the app times exactly.
+- An earlier capture showed a +9 min difference (app-reported 07:30/20:00/09:30/23:15 vs stored 07:39:00/20:09:00/09:39:00/23:24:00); that mismatch is unexplained (possibly the app values were noted imprecisely at the time) and was **not reproduced** by the controlled 13:00/13:15 test.
+- Schedule trigger is evaluated against `f2`: after setting `f2` to ~09:28, the right ramp turned on when `f2` reached the stored start `f8` = 09:39:00. The vendor app resyncs `f2` on connection.
 - No dedicated on/off flag observed; power appears driven only by intensity on `f5/f6` (0/100). Still to be proven by write tests on other characteristics.
 - Link/unlink (associate/dissociate) has no obvious dedicated flag in these fields; it may be implicit (ramp values equal vs different). Needs a controlled diff (same intensity, toggle link only).
 
@@ -112,7 +113,7 @@ f7: 94 6b 00 00  f8: b4 87 00 00  f9: 5c 1b 01 00  fa: 10 49 01 00  ffb: 06  ffc
 - [confirmed] `0x00`-`0x64` sets intensity as a 0-100 percent value (not just on/off); 0/100 proven by writes, 50/75 observed by readback.
 - [confirmed] The two characteristics drive two separate LED ramps; in linked mode both must be written with the same value.
 - [confirmed] `f2` is the device clock (seconds since midnight, uint32 LE); it tracks local time, is writable, and the vendor app resyncs it on connection. Can be used to correct drift/DST (mind the app overwrite on connect).
-- [confirmed] `f7/f8` are per-ramp schedule start and `f9/fa` per-ramp schedule end (seconds since midnight, uint32 LE), evaluated against `f2`, with a static +9 min (+540 s) offset vs app-displayed times. `ffc` role unknown (possibly schedule enable/flag).
+- [confirmed] `f7/f8` are per-ramp schedule start and `f9/fa` per-ramp schedule end (seconds since midnight, uint32 LE), evaluated against `f2`, matching app-displayed times (no offset) in controlled tests. `ffc` role unknown (possibly schedule enable/flag).
 - [open] Other characteristics in the same service may expose mode/config and the link/unlink setting (`f3`, `f4`, `ffc` candidates).
 - [open] State is not pushed by the device (no notify observed in probe); optimistic state in HA remains the right model.
 - [open] Manual mode may reset after a power cut.
@@ -120,9 +121,9 @@ f7: 94 6b 00 00  f8: b4 87 00 00  f9: 5c 1b 01 00  fa: 10 49 01 00  ffb: 06  ffc
 
 ## Open questions
 - Which characteristic controls link/unlink (associated vs dissociated ramps)? (no obvious dedicated flag; may be implicit)
-- Confirm schedule encoding by write: do writes to `f7/f8/f9/fa` take effect, and is the +9 min (+540 s) offset required on write too?
+- Confirm schedule encoding by write: do writes to `f7/f8/f9/fa` take effect and trigger as expected?
 - What is `ffc` (schedule enable/other)? What are `f3`/`f4` (`0xC3`) and `ffb` (`0x06`)?
-- Can `f2` (clock) be written to correct drift / daylight saving time?
+- Can `f2` (clock) be written safely to correct drift / daylight saving time without side effects?
 - Prove no other on/off control exists by write-testing remaining writable characteristics (with restore).
 - Does the device report current state/notify on any characteristic?
 - Does manual mode persist across power loss?

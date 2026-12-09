@@ -10,6 +10,7 @@
 - [ ] Baseline read of all characteristics (`...bff2`..`...bffc`) in known states.
 - [ ] Identify associate/dissociate (link/unlink ramps) characteristic and encoding; validate by write.
 - [ ] Identify lighting schedule (plage horaire d'allumage) characteristic(s) and encoding; validate by read diff.
+- [ ] Confirm device clock (`f2`) and schedule encoding/offset; validate clock update (drift / DST).
 - [ ] Confirm no other parameter controls on/off besides intensity 0/100 on `...bff5`/`...bff6`.
 - [ ] Identify state read/notify and authentication (if any).
 

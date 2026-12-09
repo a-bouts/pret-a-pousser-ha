@@ -12,12 +12,14 @@ disconnect), so the vendor app remains usable between commands.
 
 ## Status
 
-- Protocol confirmed on hardware (Modulo2): service `c9d9bff1-…`, characteristics `…f5` and
-  `…f6` (`READ | WRITE`). Write the **same** value to **both** ramps (linked mode): `0x64` (100) = on,
-  `0x00` = off. Brightness is a 0–100 percent scale (`0x32` = 50, `0x4B` = 75 observed).
+- Protocol confirmed on hardware (Modulo2): service `c9d9bff1-…`.
+  - `…f5` / `…f6` (R/W): left/right ramp intensity, 0–100 (`0x00` off, `0x64` on). Same value = linked; different values = dissociated.
+  - `…f2` (R/W): device clock (seconds since midnight, uint32 LE); writable, resynced by the vendor app on connect.
+  - `…f7`/`…f9` (R/W): left ramp schedule start/end; `…f8`/`…fa` (R/W): right ramp schedule start/end (seconds since midnight, uint32 LE).
+  - `…f3`/`…f4`/`…ffc` (R/W) and `…ffb` (R): roles unknown (`0xC3`, `0xC3`, `0x00000000`, `0x06` observed).
+- Vendor app bug (observed): each app connection shifts stored schedule values by +9 minutes.
 - The bridge, MQTT discovery, CLI probe and unit tests are implemented.
-- **Still to validate**: link/unlink and schedule characteristics, manual-mode persistence after a
-  power cut, on-demand reconnect reliability over time, and deployment on the Pi.
+- **Still to validate**: write support for clock/schedules/brightness in the bridge, remaining unknown characteristics, manual-mode persistence after a power cut, on-demand reconnect reliability over time, and deployment on the Pi.
 
 ## Requirements
 
@@ -86,11 +88,19 @@ Topics:
 modulo-probe scan                 # nearby BLE devices
 modulo-probe dump                 # connect and print the GATT tree
 modulo-probe read <uuid>          # read one characteristic (hex)
-modulo-probe write <uuid> 32      # raw write, for brightness experiments
-modulo-probe on / off             # write both LED ramps
+modulo-probe write <uuid> 32      # raw write to a single characteristic (hex, no 0x)
+modulo-probe on / off             # write both LED ramps (0x64 / 0x00)
 ```
 
 The target comes from `--address` / `--name` or `MODULO_ADDRESS` / `MODULO_NAME`.
+
+Notes:
+- `on`/`off` write the same value to both ramps (`...bff5` and `...bff6`). `write` targets a
+  single characteristic.
+- In linked (associated) mode the two ramps must carry the same value; writing one ramp alone
+  leaves them mismatched and the change is ignored. To set a brightness manually, write the
+  same value to both ramps. Setting different values per ramp is how the device dissociates
+  (unlinks) them.
 
 ## Behaviour
 

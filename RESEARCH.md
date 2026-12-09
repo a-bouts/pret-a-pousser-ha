@@ -80,8 +80,8 @@ All values below are little-endian where multi-byte. Encoding for time/schedule 
 Observations:
 - Schedule is per-ramp: `(f5, f7, f9) = left (intensity, start, end)`, `(f6, f8, fa) = right (intensity, start, end)`. In linked mode the two sides carry the same values; in dissociated mode they diverge.
 - Schedule encoding is **seconds since midnight (uint32 LE), no offset**: setting the app to 13:00/13:15 stored `d0 b6 00 00` (46800 s = 13:00:00) and `54 ba 00 00` (47700 s = 13:15:00), matching the app times exactly.
-- An earlier capture showed a +9 min difference (app-reported 07:30/20:00/09:30/23:15 vs stored 07:39:00/20:09:00/09:39:00/23:24:00); that mismatch is unexplained (possibly the app values were noted imprecisely at the time) and was **not reproduced** by the controlled 13:00/13:15 test.
-- Schedule trigger is evaluated against `f2`: after setting `f2` to ~09:28, the right ramp turned on when `f2` reached the stored start `f8` = 09:39:00. The vendor app resyncs `f2` on connection.
+- **Vendor app bug (confirmed by owner)**: each time the app is opened/connected, it shifts the stored schedule values (`f7/f8/f9/fa`) by **+9 minutes**. This explains the earlier +9 min capture (app-reported 07:30/20:00/09:30/23:15 vs stored 07:39:00/20:09:00/09:39:00/23:24:00) and the re-read after reopening the app (13:00/13:15 became 13:09:00/13:24:00 = `ec b8 00 00` / `70 bc 00 00`). Schedules therefore drift forward by +9 min on every app launch.
+- Schedule trigger is evaluated against `f2`: after setting `f2` to ~09:28, the right ramp turned on when `f2` reached the stored start `f8` = 09:39:00 (a value that had been shifted by the app bug). The vendor app resyncs `f2` on connection.
 - No dedicated on/off flag observed; power appears driven only by intensity on `f5/f6` (0/100). Still to be proven by write tests on other characteristics.
 - Link/unlink (associate/dissociate) has no obvious dedicated flag in these fields; it may be implicit (ramp values equal vs different). Needs a controlled diff (same intensity, toggle link only).
 

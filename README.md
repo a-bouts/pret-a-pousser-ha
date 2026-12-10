@@ -85,22 +85,30 @@ Topics:
 `modulo-probe` is used to document the device before/while validating:
 
 ```sh
-modulo-probe scan                 # nearby BLE devices
-modulo-probe dump                 # connect and print the GATT tree
-modulo-probe read <uuid>          # read one characteristic (hex)
-modulo-probe write <uuid> 32      # raw write to a single characteristic (hex, no 0x)
-modulo-probe on / off             # write both LED ramps (0x64 / 0x00)
+modulo-probe scan                                   # nearby BLE devices
+modulo-probe dump                                   # connect and print the GATT tree
+modulo-probe status                                 # read and decode known characteristics
+modulo-probe on / off                               # write both LED ramps (0x64 / 0x00)
+modulo-probe level 50                               # set both ramps to the same level (0-100)
+modulo-probe ramp left 50                           # set one ramp (different values dissociate)
+modulo-probe clock                                  # read device clock
+modulo-probe clock set 09:30:00                     # write device clock (HH:MM[:SS] or seconds)
+modulo-probe schedule                               # read per-ramp schedules
+modulo-probe schedule set both 09:00:00 20:00:00    # write schedule (left/right/both)
+modulo-probe read <uuid>                            # raw read (hex)
+modulo-probe write <uuid> 32                        # raw write to a single characteristic (hex)
 ```
 
 The target comes from `--address` / `--name` or `MODULO_ADDRESS` / `MODULO_NAME`.
 
 Notes:
-- `on`/`off` write the same value to both ramps (`...bff5` and `...bff6`). `write` targets a
-  single characteristic.
-- In linked (associated) mode the two ramps must carry the same value; writing one ramp alone
-  leaves them mismatched and the change is ignored. To set a brightness manually, write the
-  same value to both ramps. Setting different values per ramp is how the device dissociates
-  (unlinks) them.
+- `on`/`off` and `level` write the same value to both ramps (`...bff5` and `...bff6`). `ramp`
+  writes one ramp only; setting different values per ramp dissociates (unlinks) them.
+- In linked mode, writing a single ramp leaves sides mismatched and the change is ignored;
+  write both (use `level`/`on`/`off`, or set both ramps explicitly).
+- Clock and schedule values are seconds since midnight (local time). The vendor app resyncs the
+  device clock on connection. The vendor app currently shifts stored schedule values by +9 minutes
+  on each connection (app bug); the probe writes the real times given.
 
 ## Behaviour
 

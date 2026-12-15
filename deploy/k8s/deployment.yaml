@@ -18,15 +18,17 @@ spec:
       labels:
         app.kubernetes.io/name: modulo-bridge
     spec:
-      # Pin to the Pi that owns the Bluetooth adapter.
+      # Pin to the node that owns the Bluetooth adapter.
       nodeSelector:
         kubernetes.io/hostname: replace-with-pi-hostname
       # Leave time for the bridge to publish `offline` on SIGTERM.
       terminationGracePeriodSeconds: 15
       containers:
         - name: modulo-bridge
-          image: modulo-bridge:0.1.0
-          imagePullPolicy: IfNotPresent
+          # Built by .github/workflows/container.yml and published to GHCR.
+          # Replace with your GitHub owner, or pin a tag/digest.
+          image: ghcr.io/replace-with-github-owner/modulo-bridge:latest
+          imagePullPolicy: Always
           envFrom:
             - configMapRef:
                 name: modulo-bridge

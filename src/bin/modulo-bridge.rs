@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
@@ -17,6 +18,10 @@ struct Args {
     /// BLE name substring, used when no address is configured
     #[arg(long, env = "MODULO_NAME")]
     modulo_name: Option<String>,
+
+    /// Keep the BLE connection open for this many seconds of inactivity (0 = disconnect after each action)
+    #[arg(long, env = "MODULO_SESSION_IDLE_SECONDS", default_value_t = 0)]
+    session_idle_seconds: u64,
 
     #[arg(long, env = "MQTT_HOST", default_value = "localhost")]
     mqtt_host: String,
@@ -40,7 +45,10 @@ async fn main() -> Result<()> {
     let args = Args::parse();
 
     let target = Target::new(args.modulo_address.as_deref(), args.modulo_name.as_deref())?;
-    let transport = Arc::new(ModuloBle::new(target));
+    let transport = Arc::new(ModuloBle::with_idle(
+        target,
+        Duration::from_secs(args.session_idle_seconds),
+    ));
 
     let mut settings = MqttSettings::new(args.mqtt_host, args.mqtt_port, args.mqtt_client_id);
     settings.username = args.mqtt_username;

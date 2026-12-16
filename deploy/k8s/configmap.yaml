@@ -9,3 +9,7 @@ data:
   MQTT_HOST: mosquitto
   MQTT_PORT: "1883"
   RUST_LOG: info
+  # Keep BLE session alive briefly to batch commands/refresh (0 = disconnect after each action).
+  MODULO_SESSION_IDLE_SECONDS: "180"
+  # Local timezone used to sync the device clock on each new BLE connection.
+  TZ: Europe/Paris

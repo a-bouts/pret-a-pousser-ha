@@ -10,70 +10,95 @@ use tracing::{info, warn};
 
 use crate::ble::LightTransport;
 use crate::config::MqttSettings;
+use crate::protocol::{
+    intensity_to_level, level_to_intensity, DayTime, RampSchedule, INTENSITY_OPTIONS,
+};
 
-pub const TOPIC_COMMAND: &str = "modulo/switch/set";
-pub const TOPIC_STATE: &str = "modulo/switch/state";
+pub const TOPIC_INTENSITY_COMMAND: &str = "modulo/intensity/set";
+pub const TOPIC_INTENSITY_STATE: &str = "modulo/intensity/state";
+pub const TOPIC_SCHEDULE_START_COMMAND: &str = "modulo/schedule/start/set";
+pub const TOPIC_SCHEDULE_START_STATE: &str = "modulo/schedule/start/state";
+pub const TOPIC_SCHEDULE_END_COMMAND: &str = "modulo/schedule/end/set";
+pub const TOPIC_SCHEDULE_END_STATE: &str = "modulo/schedule/end/state";
 pub const TOPIC_STATUS: &str = "modulo/bridge/status";
 pub const TOPIC_ERROR: &str = "modulo/bridge/error";
-pub const TOPIC_DISCOVERY: &str = "homeassistant/switch/modulo/config";
+pub const TOPIC_DISCOVERY_INTENSITY: &str = "homeassistant/select/modulo_intensity/config";
+pub const TOPIC_DISCOVERY_SCHEDULE_START: &str = "homeassistant/time/modulo_schedule_start/config";
+pub const TOPIC_DISCOVERY_SCHEDULE_END: &str = "homeassistant/time/modulo_schedule_end/config";
 pub const TOPIC_REFRESH_COMMAND: &str = "modulo/refresh/set";
 pub const TOPIC_REFRESH_DISCOVERY: &str = "homeassistant/button/modulo_refresh/config";
 
-pub const PAYLOAD_ON: &str = "ON";
-pub const PAYLOAD_OFF: &str = "OFF";
 pub const PAYLOAD_ONLINE: &str = "online";
 pub const PAYLOAD_OFFLINE: &str = "offline";
 pub const PAYLOAD_PRESS: &str = "PRESS";
 
-const ENTITY_ID: &str = "modulo_switch";
+const DEVICE_ID: &str = "modulo";
+const INTENSITY_ID: &str = "modulo_intensity";
+const SCHEDULE_START_ID: &str = "modulo_schedule_start";
+const SCHEDULE_END_ID: &str = "modulo_schedule_end";
 const REFRESH_ID: &str = "modulo_refresh";
 
-#[must_use]
-pub fn parse_command(payload: &[u8]) -> Option<bool> {
-    match payload {
-        b"ON" => Some(true),
-        b"OFF" => Some(false),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub fn state_payload(on: bool) -> &'static [u8] {
-    if on {
-        PAYLOAD_ON.as_bytes()
-    } else {
-        PAYLOAD_OFF.as_bytes()
-    }
-}
-
-/// Home Assistant MQTT discovery payload for the Modulo switch.
-#[must_use]
-pub fn discovery_payload() -> Vec<u8> {
+fn device() -> serde_json::Value {
     json!({
+        "identifiers": [DEVICE_ID],
         "name": "Modulo",
-        "unique_id": ENTITY_ID,
-        "object_id": "modulo",
+        "manufacturer": "Prêt à Pousser",
+        "model": "Modulo",
+    })
+}
+
+#[must_use]
+pub fn intensity_discovery_payload() -> Vec<u8> {
+    json!({
+        "name": "Intensity",
+        "unique_id": INTENSITY_ID,
+        "object_id": "modulo_intensity",
         "icon": "mdi:flower",
-        "state_topic": TOPIC_STATE,
-        "command_topic": TOPIC_COMMAND,
+        "command_topic": TOPIC_INTENSITY_COMMAND,
+        "state_topic": TOPIC_INTENSITY_STATE,
         "availability_topic": TOPIC_STATUS,
-        "payload_on": PAYLOAD_ON,
-        "payload_off": PAYLOAD_OFF,
-        "state_on": PAYLOAD_ON,
-        "state_off": PAYLOAD_OFF,
-        "device": {
-            "identifiers": [ENTITY_ID],
-            "name": "Modulo",
-            "manufacturer": "Prêt à Pousser",
-            "model": "Modulo",
-        },
+        "options": INTENSITY_OPTIONS,
+        "device": device(),
         "origin": { "name": "modulo-bridge" },
     })
     .to_string()
     .into_bytes()
 }
 
-/// Home Assistant MQTT discovery payload for a manual refresh button.
+#[must_use]
+pub fn schedule_start_discovery_payload() -> Vec<u8> {
+    json!({
+        "name": "Schedule start",
+        "unique_id": SCHEDULE_START_ID,
+        "object_id": "modulo_schedule_start",
+        "icon": "mdi:clock-start",
+        "command_topic": TOPIC_SCHEDULE_START_COMMAND,
+        "state_topic": TOPIC_SCHEDULE_START_STATE,
+        "availability_topic": TOPIC_STATUS,
+        "device": device(),
+        "origin": { "name": "modulo-bridge" },
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[must_use]
+pub fn schedule_end_discovery_payload() -> Vec<u8> {
+    json!({
+        "name": "Schedule end",
+        "unique_id": SCHEDULE_END_ID,
+        "object_id": "modulo_schedule_end",
+        "icon": "mdi:clock-end",
+        "command_topic": TOPIC_SCHEDULE_END_COMMAND,
+        "state_topic": TOPIC_SCHEDULE_END_STATE,
+        "availability_topic": TOPIC_STATUS,
+        "device": device(),
+        "origin": { "name": "modulo-bridge" },
+    })
+    .to_string()
+    .into_bytes()
+}
+
 #[must_use]
 pub fn refresh_discovery_payload() -> Vec<u8> {
     json!({
@@ -84,9 +109,7 @@ pub fn refresh_discovery_payload() -> Vec<u8> {
         "command_topic": TOPIC_REFRESH_COMMAND,
         "availability_topic": TOPIC_STATUS,
         "payload_press": PAYLOAD_PRESS,
-        "device": {
-            "identifiers": [ENTITY_ID],
-        },
+        "device": { "identifiers": [DEVICE_ID] },
         "origin": { "name": "modulo-bridge" },
     })
     .to_string()
@@ -112,75 +135,173 @@ impl StatePublisher for MqttPublisher {
     }
 }
 
-/// Handle one MQTT command: drive the light, then publish the actual state read from the device.
-pub async fn handle_command(
+async fn publish_error(publisher: &dyn StatePublisher, error: &anyhow::Error) {
+    publisher
+        .publish(TOPIC_ERROR, format!("{error:#}").into_bytes(), false)
+        .await
+        .ok();
+}
+
+async fn publish_intensity(publisher: &dyn StatePublisher, level: u8) -> Result<()> {
+    publisher
+        .publish(
+            TOPIC_INTENSITY_STATE,
+            level_to_intensity(level).as_bytes().to_vec(),
+            true,
+        )
+        .await
+}
+
+async fn publish_schedule(publisher: &dyn StatePublisher, schedule: RampSchedule) -> Result<()> {
+    publisher
+        .publish(
+            TOPIC_SCHEDULE_START_STATE,
+            schedule.start.to_string().into_bytes(),
+            true,
+        )
+        .await?;
+    publisher
+        .publish(
+            TOPIC_SCHEDULE_END_STATE,
+            schedule.end.to_string().into_bytes(),
+            true,
+        )
+        .await
+}
+
+pub async fn handle_intensity_command(
     transport: &dyn LightTransport,
     publisher: &dyn StatePublisher,
     payload: &[u8],
 ) -> Result<()> {
-    let Some(on) = parse_command(payload) else {
-        warn!(
-            payload = %String::from_utf8_lossy(payload),
-            "ignoring unknown command"
-        );
+    let value = String::from_utf8_lossy(payload).trim().to_string();
+    let Some(level) = intensity_to_level(&value) else {
+        warn!(payload = %value, "ignoring unknown intensity command");
         return Ok(());
     };
-    match transport.set_power(on).await {
+    match transport.set_level(level).await {
         Ok(actual) => {
-            publisher
-                .publish(TOPIC_STATE, state_payload(actual).to_vec(), true)
-                .await?;
-            info!(
-                requested = if on { "ON" } else { "OFF" },
-                state = if actual { "ON" } else { "OFF" },
-                "light updated"
-            );
+            publish_intensity(publisher, actual).await?;
+            info!(requested = %value, level = actual, state = level_to_intensity(actual), "intensity updated");
             Ok(())
         }
         Err(error) => {
-            warn!(%error, "light update failed");
-            publisher
-                .publish(TOPIC_ERROR, format!("{error:#}").into_bytes(), false)
-                .await
-                .ok();
+            warn!(%error, "intensity update failed");
+            publish_error(publisher, &error).await;
             Err(error)
         }
     }
 }
 
-/// Handle a refresh request: read the actual device state and publish it.
+pub async fn handle_schedule_start_command(
+    transport: &dyn LightTransport,
+    publisher: &dyn StatePublisher,
+    payload: &[u8],
+) -> Result<()> {
+    let value = String::from_utf8_lossy(payload).trim().to_string();
+    let start = match value.parse::<DayTime>() {
+        Ok(time) => time,
+        Err(error) => {
+            warn!(payload = %value, %error, "ignoring invalid schedule start");
+            return Ok(());
+        }
+    };
+    let current = match transport.read_schedule().await {
+        Ok(schedule) => schedule,
+        Err(error) => {
+            warn!(%error, "failed to read current schedule before start update");
+            publish_error(publisher, &error).await;
+            return Err(error);
+        }
+    };
+    let next = RampSchedule {
+        start,
+        end: current.end,
+    };
+    match transport.set_schedule(next).await {
+        Ok(actual) => {
+            publish_schedule(publisher, actual).await?;
+            info!(start = %actual.start, end = %actual.end, "schedule start updated");
+            Ok(())
+        }
+        Err(error) => {
+            warn!(%error, "schedule start update failed");
+            publish_error(publisher, &error).await;
+            Err(error)
+        }
+    }
+}
+
+pub async fn handle_schedule_end_command(
+    transport: &dyn LightTransport,
+    publisher: &dyn StatePublisher,
+    payload: &[u8],
+) -> Result<()> {
+    let value = String::from_utf8_lossy(payload).trim().to_string();
+    let end = match value.parse::<DayTime>() {
+        Ok(time) => time,
+        Err(error) => {
+            warn!(payload = %value, %error, "ignoring invalid schedule end");
+            return Ok(());
+        }
+    };
+    let current = match transport.read_schedule().await {
+        Ok(schedule) => schedule,
+        Err(error) => {
+            warn!(%error, "failed to read current schedule before end update");
+            publish_error(publisher, &error).await;
+            return Err(error);
+        }
+    };
+    let next = RampSchedule {
+        start: current.start,
+        end,
+    };
+    match transport.set_schedule(next).await {
+        Ok(actual) => {
+            publish_schedule(publisher, actual).await?;
+            info!(start = %actual.start, end = %actual.end, "schedule end updated");
+            Ok(())
+        }
+        Err(error) => {
+            warn!(%error, "schedule end update failed");
+            publish_error(publisher, &error).await;
+            Err(error)
+        }
+    }
+}
+
 pub async fn handle_refresh(
     transport: &dyn LightTransport,
     publisher: &dyn StatePublisher,
     payload: &[u8],
 ) -> Result<()> {
     if payload != PAYLOAD_PRESS.as_bytes() {
-        warn!(
-            payload = %String::from_utf8_lossy(payload),
-            "ignoring unknown refresh payload"
-        );
+        warn!(payload = %String::from_utf8_lossy(payload), "ignoring unknown refresh payload");
         return Ok(());
     }
-    match transport.read_power().await {
-        Ok(actual) => {
-            publisher
-                .publish(TOPIC_STATE, state_payload(actual).to_vec(), true)
-                .await?;
-            info!(state = if actual { "ON" } else { "OFF" }, "state refreshed");
-            Ok(())
-        }
+    let level = match transport.read_level().await {
+        Ok(level) => level,
         Err(error) => {
             warn!(%error, "state refresh failed");
-            publisher
-                .publish(TOPIC_ERROR, format!("{error:#}").into_bytes(), false)
-                .await
-                .ok();
-            Err(error)
+            publish_error(publisher, &error).await;
+            return Err(error);
         }
-    }
+    };
+    let schedule = match transport.read_schedule().await {
+        Ok(schedule) => schedule,
+        Err(error) => {
+            warn!(%error, "schedule refresh failed");
+            publish_error(publisher, &error).await;
+            return Err(error);
+        }
+    };
+    publish_intensity(publisher, level).await?;
+    publish_schedule(publisher, schedule).await?;
+    info!(level, intensity = level_to_intensity(level), start = %schedule.start, end = %schedule.end, "state refreshed");
+    Ok(())
 }
 
-/// Run the MQTT bridge until SIGINT/SIGTERM.
 pub async fn run(settings: MqttSettings, transport: Arc<dyn LightTransport>) -> Result<()> {
     let mut options = MqttOptions::new(&settings.client_id, &settings.host, settings.port);
     options.set_keep_alive(settings.keep_alive);
@@ -226,38 +347,35 @@ pub async fn run(settings: MqttSettings, transport: Arc<dyn LightTransport>) -> 
             event = eventloop.poll() => match event {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
                     info!(host = %settings.host, port = settings.port, "MQTT connected");
-                    client
-                        .subscribe(TOPIC_COMMAND, QoS::AtLeastOnce)
-                        .await
-                        .context("subscribe to command topic")?;
-                    client
-                        .subscribe(TOPIC_REFRESH_COMMAND, QoS::AtLeastOnce)
-                        .await
-                        .context("subscribe to refresh topic")?;
-                    publisher
-                        .publish(TOPIC_DISCOVERY, discovery_payload(), true)
-                        .await
-                        .context("publish discovery payload")?;
-                    publisher
-                        .publish(TOPIC_REFRESH_DISCOVERY, refresh_discovery_payload(), true)
-                        .await
-                        .context("publish refresh discovery payload")?;
-                    publisher
-                        .publish(TOPIC_STATUS, PAYLOAD_ONLINE.as_bytes().to_vec(), true)
-                        .await
-                        .context("publish availability")?;
+                    for topic in [
+                        TOPIC_INTENSITY_COMMAND,
+                        TOPIC_SCHEDULE_START_COMMAND,
+                        TOPIC_SCHEDULE_END_COMMAND,
+                        TOPIC_REFRESH_COMMAND,
+                    ] {
+                        client.subscribe(topic, QoS::AtLeastOnce).await.with_context(|| format!("subscribe to {topic}"))?;
+                    }
+                    publisher.publish(TOPIC_DISCOVERY_INTENSITY, intensity_discovery_payload(), true).await.context("publish intensity discovery")?;
+                    publisher.publish(TOPIC_DISCOVERY_SCHEDULE_START, schedule_start_discovery_payload(), true).await.context("publish schedule start discovery")?;
+                    publisher.publish(TOPIC_DISCOVERY_SCHEDULE_END, schedule_end_discovery_payload(), true).await.context("publish schedule end discovery")?;
+                    publisher.publish(TOPIC_REFRESH_DISCOVERY, refresh_discovery_payload(), true).await.context("publish refresh discovery")?;
+                    publisher.publish(TOPIC_STATUS, PAYLOAD_ONLINE.as_bytes().to_vec(), true).await.context("publish availability")?;
                 }
                 Ok(Event::Incoming(Packet::Publish(message))) => {
-                    if message.topic == TOPIC_COMMAND {
-                        let _ = handle_command(transport.as_ref(), &publisher, &message.payload).await;
+                    if message.topic == TOPIC_INTENSITY_COMMAND {
+                        let _ = handle_intensity_command(transport.as_ref(), &publisher, &message.payload).await;
+                    } else if message.topic == TOPIC_SCHEDULE_START_COMMAND {
+                        let _ = handle_schedule_start_command(transport.as_ref(), &publisher, &message.payload).await;
+                    } else if message.topic == TOPIC_SCHEDULE_END_COMMAND {
+                        let _ = handle_schedule_end_command(transport.as_ref(), &publisher, &message.payload).await;
                     } else if message.topic == TOPIC_REFRESH_COMMAND {
                         let _ = handle_refresh(transport.as_ref(), &publisher, &message.payload).await;
                     }
                 }
                 Ok(_) => {}
                 Err(error) => {
-                    warn!(%error, "MQTT event loop error");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    warn!(%error, "MQTT connection error, retrying");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         }

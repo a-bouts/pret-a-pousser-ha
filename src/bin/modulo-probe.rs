@@ -162,8 +162,8 @@ async fn main() -> Result<()> {
             let ble = ModuloBle::new(make_target(address, name)?);
             match action {
                 None => {
-                    let left = ble.read_schedule(RampSide::Left).await?;
-                    let right = ble.read_schedule(RampSide::Right).await?;
+                    let left = ble.read_schedule_side(RampSide::Left).await?;
+                    let right = ble.read_schedule_side(RampSide::Right).await?;
                     print_schedule("left", left);
                     print_schedule("right", right);
                     Ok(())
@@ -175,16 +175,16 @@ async fn main() -> Result<()> {
                     };
                     match target {
                         ScheduleTarget::Left => {
-                            ble.set_schedule(RampSide::Left, schedule).await?;
+                            ble.set_schedule_side(RampSide::Left, schedule).await?;
                             print_schedule("left", schedule);
                         }
                         ScheduleTarget::Right => {
-                            ble.set_schedule(RampSide::Right, schedule).await?;
+                            ble.set_schedule_side(RampSide::Right, schedule).await?;
                             print_schedule("right", schedule);
                         }
                         ScheduleTarget::Both => {
-                            ble.set_schedule(RampSide::Left, schedule).await?;
-                            ble.set_schedule(RampSide::Right, schedule).await?;
+                            ble.set_schedule_side(RampSide::Left, schedule).await?;
+                            ble.set_schedule_side(RampSide::Right, schedule).await?;
                             print_schedule("left", schedule);
                             print_schedule("right", schedule);
                         }

@@ -34,7 +34,7 @@
       container = pkgs.dockerTools.buildLayeredImage {
         name = "modulo-bridge";
         tag = "0.1.0";
-        contents = [modulo-bridge];
+        contents = [modulo-bridge pkgs.tzdata];
         config = {
           Entrypoint = ["/bin/modulo-bridge"];
           Env = [

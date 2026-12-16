@@ -22,21 +22,27 @@ pub const TOPIC_SCHEDULE_END_COMMAND: &str = "modulo/schedule/end/set";
 pub const TOPIC_SCHEDULE_END_STATE: &str = "modulo/schedule/end/state";
 pub const TOPIC_STATUS: &str = "modulo/bridge/status";
 pub const TOPIC_ERROR: &str = "modulo/bridge/error";
+pub const TOPIC_BLE_CONNECTED_STATE: &str = "modulo/ble/connected/state";
 pub const TOPIC_DISCOVERY_INTENSITY: &str = "homeassistant/select/modulo_intensity/config";
 pub const TOPIC_DISCOVERY_SCHEDULE_START: &str = "homeassistant/time/modulo_schedule_start/config";
 pub const TOPIC_DISCOVERY_SCHEDULE_END: &str = "homeassistant/time/modulo_schedule_end/config";
 pub const TOPIC_REFRESH_COMMAND: &str = "modulo/refresh/set";
 pub const TOPIC_REFRESH_DISCOVERY: &str = "homeassistant/button/modulo_refresh/config";
+pub const TOPIC_DISCOVERY_BLE_CONNECTED: &str =
+    "homeassistant/binary_sensor/modulo_ble_connected/config";
 
 pub const PAYLOAD_ONLINE: &str = "online";
 pub const PAYLOAD_OFFLINE: &str = "offline";
 pub const PAYLOAD_PRESS: &str = "PRESS";
+pub const PAYLOAD_ON: &str = "ON";
+pub const PAYLOAD_OFF: &str = "OFF";
 
 const DEVICE_ID: &str = "modulo";
 const INTENSITY_ID: &str = "modulo_intensity";
 const SCHEDULE_START_ID: &str = "modulo_schedule_start";
 const SCHEDULE_END_ID: &str = "modulo_schedule_end";
 const REFRESH_ID: &str = "modulo_refresh";
+const BLE_CONNECTED_ID: &str = "modulo_ble_connected";
 
 fn device() -> serde_json::Value {
     json!({
@@ -116,6 +122,25 @@ pub fn refresh_discovery_payload() -> Vec<u8> {
     .into_bytes()
 }
 
+#[must_use]
+pub fn ble_connected_discovery_payload() -> Vec<u8> {
+    json!({
+        "name": "BLE connected",
+        "unique_id": BLE_CONNECTED_ID,
+        "object_id": BLE_CONNECTED_ID,
+        "icon": "mdi:bluetooth-connect",
+        "device_class": "connectivity",
+        "state_topic": TOPIC_BLE_CONNECTED_STATE,
+        "payload_on": PAYLOAD_ON,
+        "payload_off": PAYLOAD_OFF,
+        "availability_topic": TOPIC_STATUS,
+        "device": device(),
+        "origin": { "name": "modulo-bridge" },
+    })
+    .to_string()
+    .into_bytes()
+}
+
 #[async_trait]
 pub trait StatePublisher: Send + Sync {
     async fn publish(&self, topic: &str, payload: Vec<u8>, retain: bool) -> Result<()>;
@@ -140,6 +165,25 @@ async fn publish_error(publisher: &dyn StatePublisher, error: &anyhow::Error) {
         .publish(TOPIC_ERROR, format!("{error:#}").into_bytes(), false)
         .await
         .ok();
+}
+
+/// Publish the BLE session state only when it changes. `force` is used on (re)connect.
+pub async fn publish_ble_connection_if_changed(
+    transport: &dyn LightTransport,
+    publisher: &dyn StatePublisher,
+    last: &mut Option<bool>,
+    force: bool,
+) -> Result<()> {
+    let connected = transport.is_connected();
+    if !force && *last == Some(connected) {
+        return Ok(());
+    }
+    let payload = if connected { PAYLOAD_ON } else { PAYLOAD_OFF };
+    publisher
+        .publish(TOPIC_BLE_CONNECTED_STATE, payload.as_bytes().to_vec(), true)
+        .await?;
+    *last = Some(connected);
+    Ok(())
 }
 
 async fn publish_intensity(publisher: &dyn StatePublisher, level: u8) -> Result<()> {
@@ -332,6 +376,10 @@ pub async fn run(settings: MqttSettings, transport: Arc<dyn LightTransport>) -> 
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
 
+    let mut ble_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_ble_connected: Option<bool> = None;
+    let mut mqtt_connected = false;
+
     loop {
         tokio::select! {
             () = &mut shutdown => {
@@ -344,38 +392,53 @@ pub async fn run(settings: MqttSettings, transport: Arc<dyn LightTransport>) -> 
                 let _ = tokio::time::timeout(Duration::from_secs(2), eventloop.poll()).await;
                 return Ok(());
             }
-            event = eventloop.poll() => match event {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    info!(host = %settings.host, port = settings.port, "MQTT connected");
-                    for topic in [
-                        TOPIC_INTENSITY_COMMAND,
-                        TOPIC_SCHEDULE_START_COMMAND,
-                        TOPIC_SCHEDULE_END_COMMAND,
-                        TOPIC_REFRESH_COMMAND,
-                    ] {
-                        client.subscribe(topic, QoS::AtLeastOnce).await.with_context(|| format!("subscribe to {topic}"))?;
+            event = eventloop.poll() => {
+                match event {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        mqtt_connected = true;
+                        info!(host = %settings.host, port = settings.port, "MQTT connected");
+                        for topic in [
+                            TOPIC_INTENSITY_COMMAND,
+                            TOPIC_SCHEDULE_START_COMMAND,
+                            TOPIC_SCHEDULE_END_COMMAND,
+                            TOPIC_REFRESH_COMMAND,
+                        ] {
+                            client.subscribe(topic, QoS::AtLeastOnce).await.with_context(|| format!("subscribe to {topic}"))?;
+                        }
+                        publisher.publish(TOPIC_DISCOVERY_INTENSITY, intensity_discovery_payload(), true).await.context("publish intensity discovery")?;
+                        publisher.publish(TOPIC_DISCOVERY_SCHEDULE_START, schedule_start_discovery_payload(), true).await.context("publish schedule start discovery")?;
+                        publisher.publish(TOPIC_DISCOVERY_SCHEDULE_END, schedule_end_discovery_payload(), true).await.context("publish schedule end discovery")?;
+                        publisher.publish(TOPIC_REFRESH_DISCOVERY, refresh_discovery_payload(), true).await.context("publish refresh discovery")?;
+                        publisher.publish(TOPIC_DISCOVERY_BLE_CONNECTED, ble_connected_discovery_payload(), true).await.context("publish BLE connection discovery")?;
+                        publish_ble_connection_if_changed(transport.as_ref(), &publisher, &mut last_ble_connected, true).await.context("publish BLE connection state")?;
+                        publisher.publish(TOPIC_STATUS, PAYLOAD_ONLINE.as_bytes().to_vec(), true).await.context("publish availability")?;
                     }
-                    publisher.publish(TOPIC_DISCOVERY_INTENSITY, intensity_discovery_payload(), true).await.context("publish intensity discovery")?;
-                    publisher.publish(TOPIC_DISCOVERY_SCHEDULE_START, schedule_start_discovery_payload(), true).await.context("publish schedule start discovery")?;
-                    publisher.publish(TOPIC_DISCOVERY_SCHEDULE_END, schedule_end_discovery_payload(), true).await.context("publish schedule end discovery")?;
-                    publisher.publish(TOPIC_REFRESH_DISCOVERY, refresh_discovery_payload(), true).await.context("publish refresh discovery")?;
-                    publisher.publish(TOPIC_STATUS, PAYLOAD_ONLINE.as_bytes().to_vec(), true).await.context("publish availability")?;
-                }
-                Ok(Event::Incoming(Packet::Publish(message))) => {
-                    if message.topic == TOPIC_INTENSITY_COMMAND {
-                        let _ = handle_intensity_command(transport.as_ref(), &publisher, &message.payload).await;
-                    } else if message.topic == TOPIC_SCHEDULE_START_COMMAND {
-                        let _ = handle_schedule_start_command(transport.as_ref(), &publisher, &message.payload).await;
-                    } else if message.topic == TOPIC_SCHEDULE_END_COMMAND {
-                        let _ = handle_schedule_end_command(transport.as_ref(), &publisher, &message.payload).await;
-                    } else if message.topic == TOPIC_REFRESH_COMMAND {
-                        let _ = handle_refresh(transport.as_ref(), &publisher, &message.payload).await;
+                    Ok(Event::Incoming(Packet::Publish(message))) => {
+                        if message.topic == TOPIC_INTENSITY_COMMAND {
+                            let _ = handle_intensity_command(transport.as_ref(), &publisher, &message.payload).await;
+                        } else if message.topic == TOPIC_SCHEDULE_START_COMMAND {
+                            let _ = handle_schedule_start_command(transport.as_ref(), &publisher, &message.payload).await;
+                        } else if message.topic == TOPIC_SCHEDULE_END_COMMAND {
+                            let _ = handle_schedule_end_command(transport.as_ref(), &publisher, &message.payload).await;
+                        } else if message.topic == TOPIC_REFRESH_COMMAND {
+                            let _ = handle_refresh(transport.as_ref(), &publisher, &message.payload).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        mqtt_connected = false;
+                        last_ble_connected = None;
+                        warn!(%error, "MQTT connection error, retrying");
+                        tokio::time::sleep(Duration::from_secs(2)).await;
                     }
                 }
-                Ok(_) => {}
-                Err(error) => {
-                    warn!(%error, "MQTT connection error, retrying");
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            tick = ble_tick.tick() => {
+                let _ = tick;
+                if mqtt_connected {
+                    if let Err(error) = publish_ble_connection_if_changed(transport.as_ref(), &publisher, &mut last_ble_connected, false).await {
+                        warn!(%error, "failed to publish BLE connection state");
+                    }
                 }
             }
         }

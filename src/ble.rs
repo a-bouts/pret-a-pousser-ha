@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,6 +49,10 @@ pub trait LightTransport: Send + Sync {
     async fn read_schedule(&self) -> Result<RampSchedule>;
     /// Write the linked schedule to both ramps and return the actual schedule read back.
     async fn set_schedule(&self, schedule: RampSchedule) -> Result<RampSchedule>;
+    /// Whether a BLE session to the device is currently open. Never talks to the device.
+    fn is_connected(&self) -> bool {
+        false
+    }
 }
 
 /// How to find the Modulo: an exact address, or a name substring.
@@ -159,6 +164,7 @@ pub struct ModuloBle {
     target: Target,
     idle: Duration,
     session: Arc<Mutex<Session>>,
+    connected: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ModuloBle {
@@ -182,7 +188,14 @@ impl ModuloBle {
             target,
             idle,
             session: Arc::new(Mutex::new(Session::default())),
+            connected: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// True while a BLE session with the Modulo is open (including the idle window).
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     /// Find the Modulo and open a BLE connection.
@@ -219,6 +232,7 @@ impl ModuloBle {
             .await
             .map_err(|_| anyhow!("BLE connection timed out after {CONNECT_TIMEOUT:?}"))?
             .context("BLE connection failed")?;
+        self.connected.store(true, Ordering::Relaxed);
         Ok(peripheral)
     }
 
@@ -234,6 +248,7 @@ impl ModuloBle {
                 }
             }
             session.peripheral = None;
+            self.connected.store(false, Ordering::Relaxed);
         }
         let peripheral = self.connect().await?;
         session.peripheral = Some(peripheral.clone());
@@ -267,9 +282,11 @@ impl ModuloBle {
             if let Some(peripheral) = session.peripheral.take() {
                 disconnect_quietly(&peripheral).await;
             }
+            self.connected.store(false, Ordering::Relaxed);
             return;
         }
         let session = Arc::clone(&self.session);
+        let connected = Arc::clone(&self.connected);
         let idle = self.idle;
         tokio::spawn(async move {
             sleep(idle).await;
@@ -279,6 +296,7 @@ impl ModuloBle {
                     info!("closing idle BLE session");
                     disconnect_quietly(&peripheral).await;
                 }
+                connected.store(false, Ordering::Relaxed);
             }
         });
     }
@@ -286,6 +304,7 @@ impl ModuloBle {
     async fn drop_session(&self, session: &mut Session) {
         session.peripheral = None;
         session.generation = session.generation.wrapping_add(1);
+        self.connected.store(false, Ordering::Relaxed);
     }
 
     /// Apply a power state (both ramps), retrying once; returns the actual resulting level.
@@ -602,6 +621,10 @@ impl LightTransport for ModuloBle {
 
     async fn set_schedule(&self, schedule: RampSchedule) -> Result<RampSchedule> {
         ModuloBle::set_schedule(self, schedule).await
+    }
+
+    fn is_connected(&self) -> bool {
+        ModuloBle::is_connected(self)
     }
 }
 

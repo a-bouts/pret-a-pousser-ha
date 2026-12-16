@@ -19,7 +19,7 @@ the BLE link open briefly to batch actions (the app cannot connect during that w
   - `…f7`/`…f9` (R/W): left ramp schedule start/end; `…f8`/`…fa` (R/W): right ramp schedule start/end (seconds since midnight, uint32 LE).
   - `…f3`/`…f4`/`…ffc` (R/W) and `…ffb` (R): roles unknown (`0xC3`, `0xC3`, `0x00000000`, `0x06` observed).
 - Vendor app bug (observed): each app connection shifts stored schedule values by +9 minutes.
-- The bridge, MQTT discovery (intensity + schedule + refresh), CLI probe and unit tests are implemented.
+- The bridge, MQTT discovery (intensity + schedule + refresh + BLE connection state), CLI probe and unit tests are implemented.
 - **Still to validate**: clock sync/schedule writes on real hardware, remaining unknown characteristics, manual-mode persistence after a power cut, on-demand reconnect reliability over time, and deployment on the Pi.
 
 ## Requirements
@@ -73,6 +73,7 @@ TLS is not supported in v1 (plain MQTT on the internal network).
    - `select.modulo_intensity`: `eteint`, `faible`, `moyen`, `intense` (maps to ramp levels `0/25/50/100`, written to both ramps).
    - `time.modulo_schedule_start` / `time.modulo_schedule_end`: linked daily schedule (written to both ramps).
    - `button.modulo_refresh_state`: reads the actual device state and publishes it.
+   - `binary_sensor.modulo_ble_connected`: **ON while a BLE session with the Modulo is open**, OFF once it is closed. Because connections are on demand (and optionally held for `MODULO_SESSION_IDLE_SECONDS`), it is ON during commands/refresh and during that idle window — i.e. also when the vendor app cannot connect. This reflects the bridge's own session state and never probes the device.
 4. State is real (read back from the device after writes / on refresh), not assumed. There is no automatic polling (a BLE connection blocks the vendor app).
 
 The device clock (`f2`, seconds since midnight, no timezone) is synced to the host local time on each new BLE connection, so schedules run on the expected local time. Set `TZ=Europe/Paris` (CET/CEST) in the container.
@@ -89,6 +90,7 @@ Topics:
 | `modulo/schedule/end/state` | bridge → HA | actual end (retained) |
 | `modulo/refresh/set` | HA → bridge | `PRESS` |
 | `modulo/bridge/status` | bridge → HA | `online` / `offline` (retained, LWT) |
+| `modulo/ble/connected/state` | bridge → HA | `ON` / `OFF` (retained, BLE session state) |
 | `modulo/bridge/error` | bridge → HA | last error message (not retained) |
 
 ## Hardware probe

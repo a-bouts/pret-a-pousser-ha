@@ -1,17 +1,19 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use modulo_bridge::ble::LightTransport;
+use modulo_bridge::ble::{LightTransport, ModuloBle, Target};
 use modulo_bridge::bridge::{
-    handle_intensity_command, handle_refresh, handle_schedule_end_command,
-    handle_schedule_start_command, intensity_discovery_payload, refresh_discovery_payload,
-    schedule_end_discovery_payload, schedule_start_discovery_payload, StatePublisher,
-    PAYLOAD_OFFLINE, PAYLOAD_ONLINE, PAYLOAD_PRESS, TOPIC_DISCOVERY_INTENSITY,
-    TOPIC_DISCOVERY_SCHEDULE_END, TOPIC_DISCOVERY_SCHEDULE_START, TOPIC_ERROR,
-    TOPIC_INTENSITY_COMMAND, TOPIC_INTENSITY_STATE, TOPIC_REFRESH_COMMAND, TOPIC_REFRESH_DISCOVERY,
-    TOPIC_SCHEDULE_END_COMMAND, TOPIC_SCHEDULE_END_STATE, TOPIC_SCHEDULE_START_COMMAND,
-    TOPIC_SCHEDULE_START_STATE, TOPIC_STATUS,
+    ble_connected_discovery_payload, handle_intensity_command, handle_refresh,
+    handle_schedule_end_command, handle_schedule_start_command, intensity_discovery_payload,
+    publish_ble_connection_if_changed, refresh_discovery_payload, schedule_end_discovery_payload,
+    schedule_start_discovery_payload, StatePublisher, PAYLOAD_OFF, PAYLOAD_OFFLINE, PAYLOAD_ON,
+    PAYLOAD_ONLINE, PAYLOAD_PRESS, TOPIC_BLE_CONNECTED_STATE, TOPIC_DISCOVERY_BLE_CONNECTED,
+    TOPIC_DISCOVERY_INTENSITY, TOPIC_DISCOVERY_SCHEDULE_END, TOPIC_DISCOVERY_SCHEDULE_START,
+    TOPIC_ERROR, TOPIC_INTENSITY_COMMAND, TOPIC_INTENSITY_STATE, TOPIC_REFRESH_COMMAND,
+    TOPIC_REFRESH_DISCOVERY, TOPIC_SCHEDULE_END_COMMAND, TOPIC_SCHEDULE_END_STATE,
+    TOPIC_SCHEDULE_START_COMMAND, TOPIC_SCHEDULE_START_STATE, TOPIC_STATUS,
 };
 use modulo_bridge::protocol::{intensity_to_level, level_to_intensity, DayTime, RampSchedule};
 
@@ -23,6 +25,7 @@ struct FakeTransport {
     fail_read: bool,
     fail_schedule_read: bool,
     fail_schedule_set: bool,
+    connected: AtomicBool,
 }
 
 impl Default for FakeTransport {
@@ -38,6 +41,7 @@ impl Default for FakeTransport {
             fail_read: false,
             fail_schedule_read: false,
             fail_schedule_set: false,
+            connected: AtomicBool::new(false),
         }
     }
 }
@@ -76,6 +80,9 @@ impl FakeTransport {
     fn levels(&self) -> Vec<u8> {
         self.levels.lock().expect("transport lock").clone()
     }
+    fn set_connected(&self, connected: bool) {
+        self.connected.store(connected, Ordering::Relaxed);
+    }
 }
 
 #[async_trait]
@@ -110,6 +117,9 @@ impl LightTransport for FakeTransport {
             *self.schedule.lock().expect("schedule lock") = schedule;
             Ok(schedule)
         }
+    }
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 }
 
@@ -179,6 +189,56 @@ fn refresh_discovery_payload_points_to_refresh_topic() {
     assert_eq!(payload["command_topic"], TOPIC_REFRESH_COMMAND);
     assert_eq!(payload["availability_topic"], TOPIC_STATUS);
     assert_eq!(payload["payload_press"], PAYLOAD_PRESS);
+}
+
+#[test]
+fn ble_connected_discovery_payload_points_to_state_topic() {
+    let payload: serde_json::Value =
+        serde_json::from_slice(&ble_connected_discovery_payload()).expect("valid discovery JSON");
+    assert_eq!(payload["state_topic"], TOPIC_BLE_CONNECTED_STATE);
+    assert_eq!(payload["payload_on"], PAYLOAD_ON);
+    assert_eq!(payload["payload_off"], PAYLOAD_OFF);
+    assert_eq!(payload["device_class"], "connectivity");
+    assert_eq!(payload["availability_topic"], TOPIC_STATUS);
+    assert_eq!(
+        TOPIC_DISCOVERY_BLE_CONNECTED,
+        "homeassistant/binary_sensor/modulo_ble_connected/config"
+    );
+}
+
+#[test]
+fn modulo_ble_starts_disconnected() {
+    let transport = ModuloBle::new(Target::new(None, Some("Modulo")).expect("valid target"));
+    assert!(!transport.is_connected());
+    assert!(!LightTransport::is_connected(&transport));
+}
+
+#[tokio::test]
+async fn ble_connection_state_is_published_on_change_only() {
+    let transport = FakeTransport::default();
+    let publisher = FakePublisher::default();
+    let mut last = None;
+
+    transport.set_connected(true);
+    publish_ble_connection_if_changed(&transport, &publisher, &mut last, true)
+        .await
+        .expect("initial publish succeeds");
+    assert_eq!(publisher.messages().len(), 1);
+    assert_eq!(publisher.messages()[0].0, TOPIC_BLE_CONNECTED_STATE);
+    assert_eq!(publisher.messages()[0].1, PAYLOAD_ON.as_bytes());
+    assert!(publisher.messages()[0].2);
+
+    publish_ble_connection_if_changed(&transport, &publisher, &mut last, false)
+        .await
+        .expect("unchanged state succeeds");
+    assert_eq!(publisher.messages().len(), 1);
+
+    transport.set_connected(false);
+    publish_ble_connection_if_changed(&transport, &publisher, &mut last, false)
+        .await
+        .expect("disconnect publish succeeds");
+    assert_eq!(publisher.messages().len(), 2);
+    assert_eq!(publisher.messages()[1].1, PAYLOAD_OFF.as_bytes());
 }
 
 #[tokio::test]
@@ -287,6 +347,28 @@ async fn ble_failure_publishes_an_error() {
     let transport = FakeTransport::failing_set();
     let publisher = FakePublisher::default();
     let result = handle_intensity_command(&transport, &publisher, b"moyen").await;
+    assert!(result.is_err());
+    let messages = publisher.messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, TOPIC_ERROR);
+}
+
+#[tokio::test]
+async fn schedule_read_failure_publishes_an_error() {
+    let transport = FakeTransport::failing_schedule_read();
+    let publisher = FakePublisher::default();
+    let result = handle_schedule_start_command(&transport, &publisher, b"08:30:00").await;
+    assert!(result.is_err());
+    let messages = publisher.messages();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].0, TOPIC_ERROR);
+}
+
+#[tokio::test]
+async fn schedule_set_failure_publishes_an_error() {
+    let transport = FakeTransport::failing_schedule_set();
+    let publisher = FakePublisher::default();
+    let result = handle_schedule_start_command(&transport, &publisher, b"08:30:00").await;
     assert!(result.is_err());
     let messages = publisher.messages();
     assert_eq!(messages.len(), 1);

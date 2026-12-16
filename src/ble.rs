@@ -9,6 +9,7 @@ use btleplug::api::{
     ScanFilter, WriteType,
 };
 use btleplug::platform::{Adapter, Manager, Peripheral};
+use chrono::Timelike;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, timeout, Instant};
 use tracing::{debug, info, warn};
@@ -29,13 +30,24 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const ATTEMPTS: usize = 2;
 const RETRY_BACKOFF: Duration = Duration::from_millis(700);
 
+/// Snapshot read from the device (linked ramps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceState {
+    pub level: u8,
+    pub schedule: RampSchedule,
+}
+
 /// How the bridge talks to the light; implemented by the BLE client and by test fakes.
 #[async_trait]
 pub trait LightTransport: Send + Sync {
-    /// Apply power and return the actual resulting power state.
-    async fn set_power(&self, on: bool) -> Result<bool>;
-    /// Read the actual power state from the device.
-    async fn read_power(&self) -> Result<bool>;
+    /// Set both ramps to a level (0-100) and return the actual resulting level.
+    async fn set_level(&self, level: u8) -> Result<u8>;
+    /// Read the actual level from the device (max of both ramps).
+    async fn read_level(&self) -> Result<u8>;
+    /// Read the linked schedule (left ramp).
+    async fn read_schedule(&self) -> Result<RampSchedule>;
+    /// Write the linked schedule to both ramps and return the actual schedule read back.
+    async fn set_schedule(&self, schedule: RampSchedule) -> Result<RampSchedule>;
 }
 
 /// How to find the Modulo: an exact address, or a name substring.
@@ -210,10 +222,10 @@ impl ModuloBle {
         Ok(peripheral)
     }
 
-    async fn ensure_connected(&self, session: &mut Session) -> Result<Peripheral> {
+    async fn ensure_connected(&self, session: &mut Session) -> Result<(Peripheral, bool)> {
         if let Some(peripheral) = &session.peripheral {
             match peripheral.is_connected().await {
-                Ok(true) => return Ok(peripheral.clone()),
+                Ok(true) => return Ok((peripheral.clone(), false)),
                 Ok(false) => {
                     debug!("cached BLE session is disconnected");
                 }
@@ -225,7 +237,27 @@ impl ModuloBle {
         }
         let peripheral = self.connect().await?;
         session.peripheral = Some(peripheral.clone());
+        Ok((peripheral, true))
+    }
+
+    async fn ensure_ready(&self, session: &mut Session) -> Result<Peripheral> {
+        let (peripheral, is_new) = self.ensure_connected(session).await?;
+        discover(&peripheral).await?;
+        if is_new {
+            self.sync_clock_on(&peripheral).await;
+        }
         Ok(peripheral)
+    }
+
+    async fn sync_clock_on(&self, peripheral: &Peripheral) {
+        let Some(time) = local_daytime_now() else {
+            warn!("could not determine local time; skipping device clock sync");
+            return;
+        };
+        match write_uuid_on(peripheral, CLOCK_UUID, &time.to_le_bytes()).await {
+            Ok(()) => info!(%time, "device clock synced"),
+            Err(error) => warn!(%error, %time, "device clock sync failed"),
+        }
     }
 
     async fn finish_op(&self, session: &mut Session, keep: bool) {
@@ -256,19 +288,25 @@ impl ModuloBle {
         session.generation = session.generation.wrapping_add(1);
     }
 
-    /// Apply a power state (both ramps), retrying once; returns the actual state read back.
+    /// Apply a power state (both ramps), retrying once; returns the actual resulting level.
     pub async fn set_power(&self, on: bool) -> Result<bool> {
         let level = if on {
             crate::protocol::LEVEL_ON
         } else {
             crate::protocol::LEVEL_OFF
         };
+        let actual = self.set_level(level).await?;
+        Ok(actual > 0)
+    }
+
+    /// Set both ramps to the same level (0-100). Returns the actual level read back.
+    pub async fn set_level(&self, level: u8) -> Result<u8> {
+        let level = parse_level(level).map_err(|error| anyhow!(error))?;
         let mut last_error = None;
         for attempt in 1..=ATTEMPTS {
             let mut session = self.session.lock().await;
             let result = async {
-                let peripheral = self.ensure_connected(&mut session).await?;
-                discover(&peripheral).await?;
+                let peripheral = self.ensure_ready(&mut session).await?;
                 let value = [level];
                 for uuid in LED_CHARACTERISTICS {
                     write_uuid_on(&peripheral, uuid, &value).await?;
@@ -280,7 +318,7 @@ impl ModuloBle {
                 let right = read_optional_level(&peripheral, RampSide::Right.level_uuid())
                     .await
                     .unwrap_or(0);
-                Ok::<bool, anyhow::Error>(left > 0 || right > 0)
+                Ok::<u8, anyhow::Error>(left.max(right))
             }
             .await;
             match result {
@@ -289,7 +327,7 @@ impl ModuloBle {
                     return Ok(actual);
                 }
                 Err(error) => {
-                    warn!(attempt, %error, "BLE power attempt failed");
+                    warn!(attempt, %error, "BLE level write attempt failed");
                     self.drop_session(&mut session).await;
                     last_error = Some(error);
                     if attempt < ATTEMPTS {
@@ -299,43 +337,28 @@ impl ModuloBle {
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| anyhow!("BLE power command failed")))
+        Err(last_error.unwrap_or_else(|| anyhow!("BLE level write failed")))
     }
 
-    /// Set both ramps to the same level (0-100). Values are written as-is.
-    pub async fn set_level(&self, level: u8) -> Result<()> {
-        let level = parse_level(level).map_err(|error| anyhow!(error))?;
-        let mut last_error = None;
-        for attempt in 1..=ATTEMPTS {
-            let mut session = self.session.lock().await;
-            let result = async {
-                let peripheral = self.ensure_connected(&mut session).await?;
-                discover(&peripheral).await?;
-                let value = [level];
-                for uuid in LED_CHARACTERISTICS {
-                    write_uuid_on(&peripheral, uuid, &value).await?;
-                    debug!(%uuid, byte = value[0], "ramp written");
-                }
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    self.finish_op(&mut session, true).await;
-                    return Ok(());
-                }
-                Err(error) => {
-                    warn!(attempt, %error, "BLE write attempt failed");
-                    self.drop_session(&mut session).await;
-                    last_error = Some(error);
-                    if attempt < ATTEMPTS {
-                        drop(session);
-                        sleep(RETRY_BACKOFF).await;
-                    }
-                }
-            }
+    /// Read the actual ramp level (max of both ramps).
+    pub async fn read_level(&self) -> Result<u8> {
+        let mut session = self.session.lock().await;
+        let result = async {
+            let peripheral = self.ensure_ready(&mut session).await?;
+            let left = read_optional_level(&peripheral, RampSide::Left.level_uuid())
+                .await
+                .unwrap_or(0);
+            let right = read_optional_level(&peripheral, RampSide::Right.level_uuid())
+                .await
+                .unwrap_or(0);
+            Ok::<u8, anyhow::Error>(left.max(right))
         }
-        Err(last_error.unwrap_or_else(|| anyhow!("BLE write failed")))
+        .await;
+        match &result {
+            Ok(_) => self.finish_op(&mut session, true).await,
+            Err(_) => self.drop_session(&mut session).await,
+        }
+        result
     }
 
     /// Set one ramp to a level (0-100). Writing different values per ramp dissociates them.
@@ -346,8 +369,7 @@ impl ModuloBle {
         for attempt in 1..=ATTEMPTS {
             let mut session = self.session.lock().await;
             let result = async {
-                let peripheral = self.ensure_connected(&mut session).await?;
-                discover(&peripheral).await?;
+                let peripheral = self.ensure_ready(&mut session).await?;
                 write_uuid_on(&peripheral, uuid, &[level]).await
             }
             .await;
@@ -372,24 +394,7 @@ impl ModuloBle {
 
     /// Read the actual power state from the two ramp levels.
     pub async fn read_power(&self) -> Result<bool> {
-        let mut session = self.session.lock().await;
-        let result = async {
-            let peripheral = self.ensure_connected(&mut session).await?;
-            discover(&peripheral).await?;
-            let left = read_optional_level(&peripheral, RampSide::Left.level_uuid())
-                .await
-                .unwrap_or(0);
-            let right = read_optional_level(&peripheral, RampSide::Right.level_uuid())
-                .await
-                .unwrap_or(0);
-            Ok::<bool, anyhow::Error>(left > 0 || right > 0)
-        }
-        .await;
-        match &result {
-            Ok(_) => self.finish_op(&mut session, true).await,
-            Err(_) => self.drop_session(&mut session).await,
-        }
-        result
+        Ok(self.read_level().await? > 0)
     }
 
     /// Read the device clock (seconds since midnight).
@@ -404,7 +409,7 @@ impl ModuloBle {
     }
 
     /// Read the schedule of one ramp.
-    pub async fn read_schedule(&self, side: RampSide) -> Result<RampSchedule> {
+    pub async fn read_schedule_side(&self, side: RampSide) -> Result<RampSchedule> {
         let start = self.read_uuid(side.schedule_start_uuid()).await?;
         let end = self.read_uuid(side.schedule_end_uuid()).await?;
         Ok(RampSchedule {
@@ -413,20 +418,74 @@ impl ModuloBle {
         })
     }
 
+    /// Read the linked schedule (left ramp).
+    pub async fn read_schedule(&self) -> Result<RampSchedule> {
+        self.read_schedule_side(RampSide::Left).await
+    }
+
     /// Write the schedule of one ramp (start then end).
-    pub async fn set_schedule(&self, side: RampSide, schedule: RampSchedule) -> Result<()> {
+    pub async fn set_schedule_side(&self, side: RampSide, schedule: RampSchedule) -> Result<()> {
         self.write_uuid(side.schedule_start_uuid(), &schedule.start.to_le_bytes())
             .await?;
         self.write_uuid(side.schedule_end_uuid(), &schedule.end.to_le_bytes())
             .await
     }
 
+    /// Write the same schedule to both ramps (linked) and return the actual schedule read back.
+    pub async fn set_schedule(&self, schedule: RampSchedule) -> Result<RampSchedule> {
+        let mut last_error = None;
+        for attempt in 1..=ATTEMPTS {
+            let mut session = self.session.lock().await;
+            let result = async {
+                let peripheral = self.ensure_ready(&mut session).await?;
+                for side in [RampSide::Left, RampSide::Right] {
+                    write_uuid_on(
+                        &peripheral,
+                        side.schedule_start_uuid(),
+                        &schedule.start.to_le_bytes(),
+                    )
+                    .await?;
+                    write_uuid_on(
+                        &peripheral,
+                        side.schedule_end_uuid(),
+                        &schedule.end.to_le_bytes(),
+                    )
+                    .await?;
+                }
+                let start =
+                    read_characteristic(&peripheral, RampSide::Left.schedule_start_uuid()).await?;
+                let end =
+                    read_characteristic(&peripheral, RampSide::Left.schedule_end_uuid()).await?;
+                Ok::<RampSchedule, anyhow::Error>(RampSchedule {
+                    start: DayTime::from_le_bytes(&start).map_err(|error| anyhow!(error))?,
+                    end: DayTime::from_le_bytes(&end).map_err(|error| anyhow!(error))?,
+                })
+            }
+            .await;
+            match result {
+                Ok(actual) => {
+                    self.finish_op(&mut session, true).await;
+                    return Ok(actual);
+                }
+                Err(error) => {
+                    warn!(attempt, %error, "BLE schedule write attempt failed");
+                    self.drop_session(&mut session).await;
+                    last_error = Some(error);
+                    if attempt < ATTEMPTS {
+                        drop(session);
+                        sleep(RETRY_BACKOFF).await;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("BLE schedule write failed")))
+    }
+
     /// Read a decoded snapshot of the known characteristics.
     pub async fn read_status(&self) -> Result<DeviceStatus> {
         let mut session = self.session.lock().await;
         let result = async {
-            let peripheral = self.ensure_connected(&mut session).await?;
-            discover(&peripheral).await?;
+            let peripheral = self.ensure_ready(&mut session).await?;
             let clock = read_optional_time(&peripheral, CLOCK_UUID).await;
             let left_level = read_optional_level(&peripheral, RampSide::Left.level_uuid()).await;
             let right_level = read_optional_level(&peripheral, RampSide::Right.level_uuid()).await;
@@ -475,8 +534,7 @@ impl ModuloBle {
         for attempt in 1..=ATTEMPTS {
             let mut session = self.session.lock().await;
             let result = async {
-                let peripheral = self.ensure_connected(&mut session).await?;
-                discover(&peripheral).await?;
+                let peripheral = self.ensure_ready(&mut session).await?;
                 read_characteristic(&peripheral, uuid).await
             }
             .await;
@@ -504,8 +562,7 @@ impl ModuloBle {
         for attempt in 1..=ATTEMPTS {
             let mut session = self.session.lock().await;
             let result = async {
-                let peripheral = self.ensure_connected(&mut session).await?;
-                discover(&peripheral).await?;
+                let peripheral = self.ensure_ready(&mut session).await?;
                 write_uuid_on(&peripheral, uuid, value).await
             }
             .await;
@@ -531,12 +588,20 @@ impl ModuloBle {
 
 #[async_trait]
 impl LightTransport for ModuloBle {
-    async fn set_power(&self, on: bool) -> Result<bool> {
-        ModuloBle::set_power(self, on).await
+    async fn set_level(&self, level: u8) -> Result<u8> {
+        ModuloBle::set_level(self, level).await
     }
 
-    async fn read_power(&self) -> Result<bool> {
-        ModuloBle::read_power(self).await
+    async fn read_level(&self) -> Result<u8> {
+        ModuloBle::read_level(self).await
+    }
+
+    async fn read_schedule(&self) -> Result<RampSchedule> {
+        ModuloBle::read_schedule(self).await
+    }
+
+    async fn set_schedule(&self, schedule: RampSchedule) -> Result<RampSchedule> {
+        ModuloBle::set_schedule(self, schedule).await
     }
 }
 
@@ -575,6 +640,12 @@ async fn read_optional_schedule(
         start: DayTime::from_le_bytes(&start).ok()?,
         end: DayTime::from_le_bytes(&end).ok()?,
     })
+}
+
+fn local_daytime_now() -> Option<DayTime> {
+    let now = chrono::Local::now();
+    let seconds = now.num_seconds_from_midnight();
+    DayTime::from_seconds(seconds).ok()
 }
 
 /// Print the GATT tree of a connected peripheral.

@@ -7,8 +7,9 @@ through a small MQTT bridge written in Rust.
 Home Assistant (MQTT)  ──►  modulo-bridge (Linux + BlueZ)  ──BLE, on demand──►  Modulo
 ```
 
-The bridge connects only for the duration of a command (connect → write both LED ramps →
-disconnect), so the vendor app remains usable between commands.
+By default the bridge connects on demand for a command/refresh, then disconnects, so the vendor
+app remains usable between actions. An optional idle window (`MODULO_SESSION_IDLE_SECONDS`) keeps
+the BLE link open briefly to batch actions (the app cannot connect during that window).
 
 ## Status
 
@@ -18,8 +19,8 @@ disconnect), so the vendor app remains usable between commands.
   - `…f7`/`…f9` (R/W): left ramp schedule start/end; `…f8`/`…fa` (R/W): right ramp schedule start/end (seconds since midnight, uint32 LE).
   - `…f3`/`…f4`/`…ffc` (R/W) and `…ffb` (R): roles unknown (`0xC3`, `0xC3`, `0x00000000`, `0x06` observed).
 - Vendor app bug (observed): each app connection shifts stored schedule values by +9 minutes.
-- The bridge, MQTT discovery, CLI probe and unit tests are implemented.
-- **Still to validate**: write support for clock/schedules/brightness in the bridge, remaining unknown characteristics, manual-mode persistence after a power cut, on-demand reconnect reliability over time, and deployment on the Pi.
+- The bridge, MQTT discovery (intensity + schedule + refresh), CLI probe and unit tests are implemented.
+- **Still to validate**: clock sync/schedule writes on real hardware, remaining unknown characteristics, manual-mode persistence after a power cut, on-demand reconnect reliability over time, and deployment on the Pi.
 
 ## Requirements
 
@@ -54,29 +55,39 @@ All settings are flags or environment variables:
 |---|---|---|
 | `MODULO_ADDRESS` | – | BLE address (preferred) |
 | `MODULO_NAME` | – | BLE name substring, if no address |
+| `MODULO_SESSION_IDLE_SECONDS` | `0` | keep BLE connection alive for N seconds of inactivity (`0` = disconnect after each action) |
 | `MQTT_HOST` | `localhost` | broker host |
 | `MQTT_PORT` | `1883` | broker port |
 | `MQTT_USERNAME` / `MQTT_PASSWORD` | – | optional credentials |
 | `MQTT_CLIENT_ID` | `modulo-bridge` | MQTT client id |
-| `RUST_LOG` | `info` | log level |
+| `RUST_LOG` | `info` | log level (`btleplug` is silenced below `warn` by default) |
+| `TZ` | system | local timezone used to sync the device clock on each new BLE connection (e.g. `Europe/Paris`) |
 
 TLS is not supported in v1 (plain MQTT on the internal network).
 
 ## Home Assistant
 
 1. Add the **MQTT** integration, pointing at the same broker.
-2. Start the bridge: it publishes `homeassistant/switch/modulo/config` (retained) and the
-   availability topic `modulo/bridge/status`.
-3. `switch.modulo` appears automatically. State is optimistic: it reflects the last
-   successful write, not a read-back from the device.
-4. Schedule on/off with a normal HA automation.
+2. Start the bridge: it publishes MQTT discovery (retained) and the availability topic `modulo/bridge/status`.
+3. Entities appear automatically:
+   - `select.modulo_intensity`: `eteint`, `faible`, `moyen`, `intense` (maps to ramp levels `0/25/50/100`, written to both ramps).
+   - `time.modulo_schedule_start` / `time.modulo_schedule_end`: linked daily schedule (written to both ramps).
+   - `button.modulo_refresh_state`: reads the actual device state and publishes it.
+4. State is real (read back from the device after writes / on refresh), not assumed. There is no automatic polling (a BLE connection blocks the vendor app).
+
+The device clock (`f2`, seconds since midnight, no timezone) is synced to the host local time on each new BLE connection, so schedules run on the expected local time. Set `TZ=Europe/Paris` (CET/CEST) in the container.
 
 Topics:
 
 | Topic | Direction | Payload |
 |---|---|---|
-| `modulo/switch/set` | HA → bridge | `ON` / `OFF` |
-| `modulo/switch/state` | bridge → HA | `ON` / `OFF` (retained) |
+| `modulo/intensity/set` | HA → bridge | `eteint` / `faible` / `moyen` / `intense` |
+| `modulo/intensity/state` | bridge → HA | actual intensity (retained) |
+| `modulo/schedule/start/set` | HA → bridge | `HH:MM:SS` (local time) |
+| `modulo/schedule/start/state` | bridge → HA | actual start (retained) |
+| `modulo/schedule/end/set` | HA → bridge | `HH:MM:SS` (local time) |
+| `modulo/schedule/end/state` | bridge → HA | actual end (retained) |
+| `modulo/refresh/set` | HA → bridge | `PRESS` |
 | `modulo/bridge/status` | bridge → HA | `online` / `offline` (retained, LWT) |
 | `modulo/bridge/error` | bridge → HA | last error message (not retained) |
 

@@ -57,6 +57,18 @@ pub const LEVEL_MAX: u8 = 100;
 /// Number of seconds in a day.
 pub const DAY_SECONDS: u32 = 24 * 60 * 60;
 
+/// Named intensity levels exposed to Home Assistant.
+pub const INTENSITY_OFF: &str = "eteint";
+pub const INTENSITY_LOW: &str = "faible";
+pub const INTENSITY_MEDIUM: &str = "moyen";
+pub const INTENSITY_HIGH: &str = "intense";
+pub const INTENSITY_OPTIONS: [&str; 4] = [
+    INTENSITY_OFF,
+    INTENSITY_LOW,
+    INTENSITY_MEDIUM,
+    INTENSITY_HIGH,
+];
+
 /// Byte written to a LED characteristic for the requested power state.
 #[must_use]
 pub const fn level_byte(on: bool) -> u8 {
@@ -73,6 +85,29 @@ pub fn parse_level(value: u8) -> Result<u8, String> {
         Err(format!("level {value} is out of range (0-100)"))
     } else {
         Ok(value)
+    }
+}
+
+/// Map a named intensity to a ramp level (0-100).
+#[must_use]
+pub fn intensity_to_level(name: &str) -> Option<u8> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        INTENSITY_OFF => Some(0),
+        INTENSITY_LOW => Some(25),
+        INTENSITY_MEDIUM => Some(50),
+        INTENSITY_HIGH => Some(100),
+        _ => None,
+    }
+}
+
+/// Map a ramp level (0-100) to the closest named intensity.
+#[must_use]
+pub fn level_to_intensity(level: u8) -> &'static str {
+    match level {
+        0 => INTENSITY_OFF,
+        1..=37 => INTENSITY_LOW,
+        38..=74 => INTENSITY_MEDIUM,
+        _ => INTENSITY_HIGH,
     }
 }
 
